@@ -1,6 +1,7 @@
 """Host-contract tests; no MoviePilot server, account or network is required."""
 
 import copy
+import hashlib
 import importlib.util
 import json
 import sys
@@ -56,7 +57,7 @@ def load_plugin(version):
         module = types.ModuleType(name)
         module.__path__ = []
         sys.modules[name] = module
-    events = types.SimpleNamespace(TransferComplete="transfer", MetadataScrape="scrape")
+    events = types.SimpleNamespace(TransferComplete="transfer", MetadataScrape="scrape", SubtitleTransferComplete="subtitle")
     manager = types.SimpleNamespace(register=lambda event: lambda function: function)
     logger = types.SimpleNamespace(warning=lambda *args: None)
     for name in ("app.core.event", "app.sdk.events"):
@@ -131,6 +132,41 @@ class BridgeContract:
         self.assertEqual("欧美剧集/Example", job["relative_path"])
         self.assertEqual("Season 1/S01E01.mkv", job["completed_item"])
         self.assertEqual(1, job["version"])
+
+    def test_subtitle_event_scopes_work_to_local_subtitles(self):
+        season = self.folder / "Season 1"
+        season.mkdir()
+        subtitle = season / "Episode.S01E02.zh-CN.SRT"
+        subtitle.touch()
+        (season / "other.mkv").touch()
+        def send(target, storage):
+            self.plugin.enqueue_subtitle(types.SimpleNamespace(event_data={
+                "transferinfo": {"target_diritem": {"path": str(self.folder), "storage": "local"},
+                                 "target_item": {"path": str(target), "storage": storage}}}))
+        send(subtitle, "rclone")
+        send(season / "other.mkv", "local")
+        outside = self.root / "outside.srt"
+        outside.touch()
+        send(outside, "local")
+        self.assertEqual([], list((self.bridge / "inbox").glob("*.json")))
+        send(subtitle, "local")
+        send(subtitle, "local")
+        jobs = list((self.bridge / "inbox").glob("*.json"))
+        self.assertEqual(1, len(jobs))
+        job = json.loads(jobs[0].read_text(encoding="utf-8"))
+        relative = "欧美剧集/Example/Season 1"
+        self.assertEqual(relative, job["relative_path"])
+        self.assertEqual("subtitle_reconcile", job["trigger"])
+        self.assertEqual(subtitle.name, job["completed_item"])
+        self.assertEqual(hashlib.sha256(("subtitle_reconcile" + chr(0) + relative).encode()).hexdigest(), job["id"])
+        # An existing ordinary job for this same season must retain its own ID.
+        with patch.object(self.plugin, "_atomic_write", side_effect=OSError("offline")):
+            self.plugin._enqueue_directory({"path": str(season), "storage": "local"}, "transfer_complete")
+            send(subtitle, "local")
+        pending = self.plugin.get_data("pending_jobs")
+        self.assertEqual({"subtitle_reconcile", "transfer_complete"},
+                         {entry["job"]["trigger"] for entry in pending.values()})
+
 
     def test_metadata_scrape_directory_and_grouped_path(self):
         grouped = self.media / "剧集" / "欧美剧集" / "Example"
@@ -300,12 +336,12 @@ class DistributionTests(unittest.TestCase):
     def test_self_contained_versions_stay_in_parity(self):
         v2 = (ROOT / "plugins.v2/gdrivearchiverbridge/__init__.py").read_text(encoding="utf-8")
         v3 = (ROOT / "plugins.v3/gdrivearchiverbridge/__init__.py").read_text(encoding="utf-8")
-        v2 = v2.replace("app.core.event", "app.sdk.events").replace("app.log import", "app.sdk.logging import").replace("app.plugins import", "app.sdk.plugin import").replace('plugin_version = "2.3.0"', 'plugin_version = "3.3.0"')
+        v2 = v2.replace("app.core.event", "app.sdk.events").replace("app.log import", "app.sdk.logging import").replace("app.plugins import", "app.sdk.plugin import").replace('plugin_version = "2.4.0"', 'plugin_version = "3.4.0"')
         self.assertEqual(v2, v3)
         for version in (2, 3):
             manifest = json.loads((ROOT / f"package.v{version}.json").read_text(encoding="utf-8"))["GDriveArchiverBridge"]
-            self.assertEqual(f"{version}.3.0", manifest["version"])
-            self.assertIn(f"v{version}.3.0", manifest["history"])
+            self.assertEqual(f"{version}.4.0", manifest["version"])
+            self.assertIn(f"v{version}.4.0", manifest["history"])
             self.assertIn(f">={version}.0.0", manifest["system_version"])
 
 

@@ -305,7 +305,7 @@ class GDriveArchiverBridge(_PluginBase):
     plugin_name = "Google Drive 归档桥接"
     plugin_desc = "整理事件入队、归档状态仪表盘与宿主机控制。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.3.0"
+    plugin_version = "3.4.0"
     plugin_author = "irisrclone"
     author_url = ""
     plugin_config_prefix = "gdrivearchiverbridge_"
@@ -1061,6 +1061,29 @@ class GDriveArchiverBridge(_PluginBase):
         info = _get(data, "transferinfo")
         self._enqueue_directory(_get(info, "target_diritem"), "transfer_complete", _get(_get(info, "target_item"), "path"))
 
+    def enqueue_subtitle(self, event: Event):
+        info = _get(_get(event, "event_data"), "transferinfo")
+        item = _get(info, "target_item")
+        value = _get(item, "path")
+        if not isinstance(value, (str, Path)):
+            return
+        for source in (item, _get(info, "target_diritem")):
+            storage = _get(source, "storage")
+            if storage and str(getattr(storage, "value", storage)).lower() not in {"local", "本地"}:
+                return
+        path = Path(value)
+        if not path.is_absolute() or path.suffix.lower() not in {
+            ".srt", ".ass", ".ssa", ".vtt", ".sub", ".idx", ".sup", ".smi", ".sami", ".ttml", ".dfxp",
+        }:
+            return
+        if path.is_symlink() or not path.is_file():
+            return
+        self._enqueue_directory({"path": str(path.parent), "storage": "local"}, "subtitle_reconcile", value)
+
+    # Older MoviePilot releases may not expose the standalone subtitle event.
+    if hasattr(EventType, "SubtitleTransferComplete"):
+        enqueue_subtitle = eventmanager.register(EventType.SubtitleTransferComplete)(enqueue_subtitle)
+
     @eventmanager.register(EventType.MetadataScrape)
     def enqueue_metadata_scrape(self, event: Event):
         self._enqueue_directory(_get(_get(event, "event_data"), "fileitem"), "metadata_scrape")
@@ -1085,7 +1108,8 @@ class GDriveArchiverBridge(_PluginBase):
                     completed_item = Path(completed_path).resolve().relative_to(target).as_posix()
                     if completed_item == ".":
                         completed_item = ""
-                job_id = hashlib.sha256(relative.encode("utf-8")).hexdigest()
+                identity = f"subtitle_reconcile\x00{relative}" if trigger == "subtitle_reconcile" else relative
+                job_id = hashlib.sha256(identity.encode("utf-8")).hexdigest()
                 queue_id = hashlib.sha256(f"{job_id}\x00{trigger}\x00{completed_item}".encode("utf-8")).hexdigest()
                 job = {"version": 1, "id": job_id, "source_path": str(target), "relative_path": relative,
                        "trigger": trigger, "completed_item": completed_item, "created_at": _now()}
