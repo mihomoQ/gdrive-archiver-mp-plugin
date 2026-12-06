@@ -247,14 +247,17 @@ class BridgeContract:
 
     def test_all_commands_and_manual_directory_scope(self):
         self.status()
-        for action in ("pause", "resume", "retry", "check_accounts"):
+        for action in ("pause", "resume", "retry", "clear_failed", "check_accounts"):
             self.assertEqual("pending", self.plugin.submit_command(self.module.CommandRequest(action)).status)
         self.assertEqual("pending", self.plugin.submit_command(self.module.CommandRequest("retry", job_id="a" * 64)).status)
+        self.assertEqual("pending", self.plugin.submit_command(self.module.CommandRequest("clear_failed", job_id="b" * 64)).status)
         self.assertEqual("pending", self.plugin.submit_command(self.module.CommandRequest("enqueue", relative_path="欧美剧集/Example")).status)
         for path in ("../media/欧美剧集/Example", "/欧美剧集/Example", "欧美剧集", "C:/media/x", "欧美剧集/../Example", "欧美剧集\\Example", "missing/folder"):
             self.assertEqual("error", self.plugin.submit_command(self.module.CommandRequest("enqueue", relative_path=path)).status)
         self.assertEqual("error", self.plugin.submit_command(self.module.CommandRequest("delete")).status)
         self.assertEqual("error", self.plugin.submit_command(self.module.CommandRequest("retry", job_id="../../x")).status)
+        self.assertEqual("error", self.plugin.submit_command(self.module.CommandRequest("clear_failed", job_id="not-hex")).status)
+        self.assertEqual("error", self.plugin.submit_command(self.module.CommandRequest("pause", job_id="a" * 64)).status)
         self.assertEqual("error", self.plugin.get_result("../../state").status)
 
     def test_config_once_resets_before_submit_and_survives_reinit(self):
@@ -336,12 +339,12 @@ class DistributionTests(unittest.TestCase):
     def test_self_contained_versions_stay_in_parity(self):
         v2 = (ROOT / "plugins.v2/gdrivearchiverbridge/__init__.py").read_text(encoding="utf-8")
         v3 = (ROOT / "plugins.v3/gdrivearchiverbridge/__init__.py").read_text(encoding="utf-8")
-        v2 = v2.replace("app.core.event", "app.sdk.events").replace("app.log import", "app.sdk.logging import").replace("app.plugins import", "app.sdk.plugin import").replace('plugin_version = "2.4.0"', 'plugin_version = "3.4.0"')
+        v2 = v2.replace("app.core.event", "app.sdk.events").replace("app.log import", "app.sdk.logging import").replace("app.plugins import", "app.sdk.plugin import").replace('plugin_version = "2.5.0"', 'plugin_version = "3.5.0"')
         self.assertEqual(v2, v3)
         for version in (2, 3):
             manifest = json.loads((ROOT / f"package.v{version}.json").read_text(encoding="utf-8"))["GDriveArchiverBridge"]
-            self.assertEqual(f"{version}.4.0", manifest["version"])
-            self.assertIn(f"v{version}.4.0", manifest["history"])
+            self.assertEqual(f"{version}.5.0", manifest["version"])
+            self.assertIn(f"v{version}.5.0", manifest["history"])
             self.assertIn(f">={version}.0.0", manifest["system_version"])
 
 

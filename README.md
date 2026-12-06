@@ -8,8 +8,8 @@
 
 | MoviePilot | 索引 | 自包含源码 | 插件版本 |
 | --- | --- | --- | --- |
-| V2，`>=2.0.0,<3.0.0` | `package.v2.json` | `plugins.v2/gdrivearchiverbridge/__init__.py` | 2.4.0 |
-| V3，`>=3.0.0` | `package.v3.json` | `plugins.v3/gdrivearchiverbridge/__init__.py` | 3.4.0 |
+| V2，`>=2.0.0,<3.0.0` | `package.v2.json` | `plugins.v2/gdrivearchiverbridge/__init__.py` | 2.5.0 |
+| V3，`>=3.0.0` | `package.v3.json` | `plugins.v3/gdrivearchiverbridge/__init__.py` | 3.5.0 |
 
 V2 使用对应的历史宿主导入；V3 使用 `app.sdk.plugin`、`app.sdk.events` 和 `app.sdk.logging`。两个目录都能单独被 MP 安装，不需要安装另一版本的源码，无额外 Python 依赖。
 
@@ -56,7 +56,7 @@ V2 2.2.0 / V3 3.2.0 起，启用插件后默认把 archiver 的上传速度加�
 ### 手动暂停与继续
 
 1. 在 MoviePilot 打开“Google Drive 归档桥接”的插件设置，保持“启用插件”开启。
-2. 在“操作”中选择“暂停新上传”或“继续上传”。暂停/继续时，将“重试任务 ID（留空重试全部异常任务）”和“手动入队相对目录，例如 欧美剧集/剧名”留空。
+2. 在“操作”中选择“暂停新上传”或“继续上传”。暂停/继续时，将“任务 ID（用于重试或清除失效任务；留空批量处理）”和“手动入队相对目录，例如 欧美剧集/剧名”留空。
 3. 勾选“执行一次所选操作（保存后自动关闭）”，然后保存。
 4. 回到首页“Google Drive 归档”仪表盘或插件详情页，查看“操作回执”。对应的 `pause` 或 `resume` 显示 `done`，才表示归档器已执行；`pending` 仍在等待，`error` 需按提示处理。
 
@@ -71,6 +71,7 @@ V2 2.2.0 / V3 3.2.0 起，启用插件后默认把 archiver 的上传速度加�
 | 暂停新上传 | 停止新文件开始上传，已开始的文件继续完成 |
 | 继续上传 | 解除暂停，恢复上传派发 |
 | 重试任务 | 填任务 ID 重试该任务；留空重试所有异常/等待账号任务，不解除全局暂停 |
+| 清除失效任务 | 填任务 ID 清除该条失败记录，留空批量清除；仅清除媒体分类目录正常挂载、本地源目录已不存在且无未确认个人盘暂存的 `failed` 任务 |
 | 重新检查账号 | 请求宿主机重新检查账号 |
 | 手动添加媒体目录 | 填媒体根目录下的目录，如 `欧美剧集/剧名`，不填绝对路径，不解除全局暂停 |
 
@@ -140,7 +141,7 @@ POST /api/v1/plugin/GDriveArchiverBridge/command
 GET  /api/v1/plugin/GDriveArchiverBridge/result/{command_id}
 ```
 
-POST JSON 示例：暂停 `{"action":"pause"}`，继续 `{"action":"resume"}`，重试 `{"action":"retry","job_id":"<64位任务ID>"}`，手动入队 `{"action":"enqueue","relative_path":"欧美剧集/剧名"}`。这些请求也需要读取对应回执确认执行。
+POST JSON 示例：暂停 `{"action":"pause"}`，继续 `{"action":"resume"}`，重试 `{"action":"retry","job_id":"<64位任务ID>"}`，清除失效任务 `{"action":"clear_failed","job_id":"<64位任务ID，可选>"}`，手动入队 `{"action":"enqueue","relative_path":"欧美剧集/剧名"}`。这些请求也需要读取对应回执确认执行。
 
 控制响应示例：
 

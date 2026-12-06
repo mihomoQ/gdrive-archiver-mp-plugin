@@ -109,7 +109,7 @@ class StatusView:
     commands: List[CommandView] = field(default_factory=list)
 
 
-_ACTIONS = {"pause", "resume", "retry", "check_accounts", "enqueue"}
+_ACTIONS = {"pause", "resume", "retry", "clear_failed", "check_accounts", "enqueue"}
 _HEX32 = re.compile(r"[a-f0-9]{32}\Z")
 _HEX64 = re.compile(r"[a-f0-9]{64}\Z")
 
@@ -305,7 +305,7 @@ class GDriveArchiverBridge(_PluginBase):
     plugin_name = "Google Drive 归档桥接"
     plugin_desc = "整理事件入队、归档状态仪表盘与宿主机控制。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.4.0"
+    plugin_version = "3.5.0"
     plugin_author = "irisrclone"
     author_url = ""
     plugin_config_prefix = "gdrivearchiverbridge_"
@@ -564,9 +564,10 @@ class GDriveArchiverBridge(_PluginBase):
             self._field("VSelect", "control_action", "操作", items=[
                 {"title": "请选择操作", "value": ""},
                 {"title": "暂停新上传", "value": "pause"}, {"title": "继续上传", "value": "resume"},
-                {"title": "重试任务", "value": "retry"}, {"title": "重新检查账号", "value": "check_accounts"},
+                {"title": "重试任务", "value": "retry"}, {"title": "清除失效任务", "value": "clear_failed"},
+                {"title": "重新检查账号", "value": "check_accounts"},
                 {"title": "手动添加媒体目录", "value": "enqueue"}]),
-            self._field("VTextField", "control_job_id", "重试任务 ID（留空重试全部异常任务）"),
+            self._field("VTextField", "control_job_id", "任务 ID（用于重试或清除失效任务；留空批量处理）"),
             self._field("VTextField", "control_relative_path", "手动入队相对目录，例如 欧美剧集/剧名"),
             self._field("VSwitch", "onlyonce", "执行一次所选操作（保存后自动关闭）"),
         ]
@@ -707,8 +708,8 @@ class GDriveArchiverBridge(_PluginBase):
             action = payload.action
             if not self._enabled or action not in _ACTIONS:
                 return CommandView(message="插件未启用或操作不受支持")
-            if payload.job_id and (action != "retry" or not _HEX64.fullmatch(payload.job_id)):
-                return CommandView(message="重试任务 ID 必须为 64 位小写十六进制")
+            if payload.job_id and (action not in {"retry", "clear_failed"} or not _HEX64.fullmatch(payload.job_id)):
+                return CommandView(message="仅重试或清除失效任务可指定 64 位小写十六进制任务 ID")
             if payload.relative_path and action != "enqueue":
                 return CommandView(message="只有手动入队可以指定目录")
             try:
@@ -1036,7 +1037,7 @@ class GDriveArchiverBridge(_PluginBase):
             if job.last_error:
                 detail += "\n" + job.last_error
             jobs.append((job.relative_path or "未命名任务", detail))
-        actions = {"pause": "暂停新上传", "resume": "恢复上传", "retry": "重试任务", "check_accounts": "检查账号", "enqueue": "手动入队"}
+        actions = {"pause": "暂停新上传", "resume": "恢复上传", "retry": "重试任务", "clear_failed": "清除失效任务", "check_accounts": "检查账号", "enqueue": "手动入队"}
         panels = [self._detail_panel(f"任务队列 · 显示 {len(jobs)}/{sum(state.job_counts.values())} 项", self._detail_rows(jobs)),
                   self._detail_panel(f"上传账号 · 显示 {min(50, len(state.accounts))}/{len(state.accounts)} 项", self._account_cards(state, 50)),
                   self._detail_panel("操作回执 · 最近 20 条", self._detail_rows([
