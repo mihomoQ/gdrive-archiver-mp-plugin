@@ -110,8 +110,64 @@ class StatusView:
 
 
 _ACTIONS = {"pause", "resume", "retry", "clear_failed", "check_accounts", "enqueue"}
+_RESULT_ACTIONS = _ACTIONS | {"update_settings"}
 _HEX32 = re.compile(r"[a-f0-9]{32}\Z")
 _HEX64 = re.compile(r"[a-f0-9]{64}\Z")
+
+# Only these fields can move between the public snapshot and a settings command.
+# Keep all values out of the persistent MoviePilot configuration.
+_SETTING_GROUPS = (
+    ("传输与网络", (
+        ("prefer_ipv6", "上传优先使用 IPv6", "switch", "IPv6 不可用时回退到 IPv4。"),
+        ("skip_image_files", "跳过图片文件", "switch", "跳过的图片保留在本地。"),
+        ("reconcile_subtitles", "定期补传字幕", "switch", "检查近期已归档目录中的新增字幕。"),
+        ("upload_workers", "同时上传文件数", "workers", "全机上限，1–64。"),
+        ("max_uploads_per_account", "单账号并发数", "workers", "每个账号的上限，1–64。"),
+        ("drive_chunk_size", "上传分块大小", "size", "256K 至 1G，按 2 的幂递增。每路上传单独占用缓冲。"),
+        ("drive_upload_cutoff", "分块上传阈值", "size", "带单位，例如 256M，最大 1G。"),
+    )),
+    ("扫描与重试", (
+        ("scan_interval_seconds", "任务扫描间隔（秒）", "seconds", ""),
+        ("stable_seconds", "文件稳定等待（秒）", "seconds", ""),
+        ("retry_seconds", "失败重试间隔（秒）", "seconds", ""),
+        ("history_days", "历史保留天数", "days", "缩短后到期记录会被清理。"),
+        ("account_scan_seconds", "账号发现间隔（秒）", "seconds", ""),
+        ("health_check_seconds", "账号健康检查间隔（秒）", "seconds", ""),
+    )),
+    ("账号容量与额度", (
+        ("capacity_floor_bytes", "账号最低总容量（字节）", "bytes", "严格大于 750 GB 填 750000000001。"),
+        ("daily_limit_bytes", "单账号 24 小时预算（字节）", "bytes", "滚动计算，750 GB 填 750000000000。"),
+    )),
+)
+_SETTINGS = {key: (label, kind) for _, group in _SETTING_GROUPS for key, label, kind, _ in group}
+_MAX_SETTING = {"workers": 64, "seconds": 31536000, "days": 36500, "bytes": 2**53 - 1}
+
+
+def _parse_setting(key, value):
+    label, kind = _SETTINGS[key]
+    if kind == "switch":
+        if type(value) is not bool:
+            raise ValueError(f"“{label}”需要开关值")
+        return value
+    if kind in _MAX_SETTING:
+        maximum = _MAX_SETTING[kind]
+        if isinstance(value, str) and re.fullmatch(r"[0-9]{1,16}", value.strip()):
+            value = int(value)
+        if type(value) is not int or not 1 <= value <= maximum:
+            raise ValueError(f"“{label}”请填写 1 至 {maximum} 的整数")
+        return value
+    value = value.strip() if isinstance(value, str) else ""
+    match = re.fullmatch(r"([1-9][0-9]{0,9})(B|[KMG](?:i?B)?)", value, re.IGNORECASE | re.ASCII)
+    if not match:
+        raise ValueError(f"“{label}”请填写整数和单位，例如 256M")
+    unit = match[2][0].upper()
+    size = int(match[1]) * 1024 ** "BKMG".index(unit)
+    if size > 1024**3:
+        raise ValueError(f"“{label}”最大为 1G")
+    if key == "drive_chunk_size" and (size < 256 * 1024 or size & (size - 1)):
+        raise ValueError("分块大小从 256K 到 1G，须为 2 的幂")
+    # rclone accepts the compact form even when a long spelling is invalid.
+    return match[1] + unit
 
 
 def _text(value: Any, limit: int = 1000) -> str:
@@ -305,7 +361,7 @@ class GDriveArchiverBridge(_PluginBase):
     plugin_name = "Google Drive 归档桥接"
     plugin_desc = "整理事件入队、归档状态仪表盘与宿主机控制。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.5.0"
+    plugin_version = "3.6.0"
     plugin_author = "irisrclone"
     author_url = ""
     plugin_config_prefix = "gdrivearchiverbridge_"
@@ -339,8 +395,10 @@ class GDriveArchiverBridge(_PluginBase):
         home_reset = any(config.get(key, default) != default for key, default in
                          (("home_busy", False), ("home_error", False), ("home_message", "")))
         config.update(home_busy=False, home_error=False, home_message="")
-        if home_reset and config.get("onlyonce") is not True:
-            self.update_config(config)
+        draft = {k.removeprefix("settings_"): config.pop(k) for k in list(config)
+                 if isinstance(k, str) and k.startswith("settings_")}
+        apply_settings = draft.get("apply") is True
+        execute = config.get("onlyonce") is True
         with self._lock:
             self._library_root = str(config.get("library_root") or "/media")
             self._bridge_dir = str(config.get("bridge_dir") or "/bridge")
@@ -369,18 +427,30 @@ class GDriveArchiverBridge(_PluginBase):
                 logger.warning("Google Drive 归档暂时无法读取通知或操作历史，保留当前内存状态。")
             self._pending_loaded = False
             self._load_pending_locked()
-            if config.get("onlyonce") is True:
-                # Reset BEFORE submitting, so an MP reload cannot replay a control.
+            if draft or home_reset or execute:
+                # Reset BEFORE dispatch so reloads cannot replay an action and
+                # stored drafts cannot override the next form's live defaults.
                 config["onlyonce"] = False
-                saved = self.update_config(config)
+                try:
+                    saved = self.update_config(config)
+                except Exception:
+                    saved = False
                 if saved is False:
-                    self._control_error = "未能清除执行一次开关，未提交操作。"
-                else:
+                    self._control_error = "未能重置临时表单，未提交操作。请检查 MoviePilot 配置保存权限。"
+                elif type(draft.get("apply", False)) is not bool:
+                    self._control_error = "归档器设置开关无效，请重新打开设置。"
+                elif apply_settings and execute:
+                    self._control_error = "请分开保存归档器设置和执行一次操作。本次两项均未提交。"
+                elif apply_settings:
+                    self._control_error = self._apply_settings_locked(draft)
+                elif execute:
                     reply = self.submit_command(CommandRequest(
                         action=str(config.get("control_action") or ""),
                         job_id=str(config.get("control_job_id") or "").strip(),
                         relative_path=str(config.get("control_relative_path") or "").strip()))
                     self._control_error = reply.message if reply.status == "error" else ""
+                else:
+                    self._control_error = ""
 
     def get_state(self) -> bool:
         return self._enabled
@@ -571,11 +641,107 @@ class GDriveArchiverBridge(_PluginBase):
             self._field("VTextField", "control_relative_path", "手动入队相对目录，例如 欧美剧集/剧名"),
             self._field("VSwitch", "onlyonce", "执行一次所选操作（保存后自动关闭）"),
         ]
-        return [{"component": "VForm", "content": fields_json}], {
+        defaults = {
             "home_busy": False, "home_error": False, "home_message": "",
             "enabled": False, "library_root": "/media", "bridge_dir": "/bridge", "notify_results": False,
             "aggregate_upload_speed": True, "outbox_poll_seconds": 3, "control_action": "", "control_job_id": "",
             "control_relative_path": "", "onlyonce": False}
+        with self._lock:
+            if self._control_error:
+                fields_json.append(self._view_node("VAlert", self._control_error, type="warning", variant="tonal"))
+            self._settings_form(fields_json, defaults)
+        return [{"component": "VForm", "content": fields_json}], defaults
+
+    def _settings_snapshot(self):
+        if not self._enabled:
+            raise ValueError("请先启用插件并保存共享目录，再打开设置调整归档器参数。")
+        raw, view = self._read_transfer_status()
+        if not view.online:
+            raise ValueError("归档器离线或状态已过期。请在服务恢复后重新打开设置。")
+        settings = raw.get("settings")
+        if not isinstance(settings, dict):
+            raise ValueError("当前归档器不支持在线配置。请升级宿主机程序，原有操作仍可使用。")
+        revision, values = settings.get("revision"), settings.get("values")
+        if not isinstance(revision, str) or not _HEX64.fullmatch(revision) or not isinstance(values, dict):
+            raise ValueError("归档器设置快照无效，请重新打开设置。")
+        model = {}
+        for key, (_, kind) in _SETTINGS.items():
+            value = values.get(key)
+            if kind == "switch" and type(value) is bool:
+                model[key] = value
+            elif kind in _MAX_SETTING and type(value) is int and value > 0:
+                # Text models preserve exact byte counts across the browser.
+                model[key] = str(value)
+            elif kind == "size" and isinstance(value, str) and value and _text(value, 64) == value:
+                model[key] = value
+            else:
+                raise ValueError("归档器设置不完整，请检查宿主机版本。")
+        blocked = ""
+        if settings.get("pending") is not False:
+            blocked = _text(settings.get("message"), 180) or "上次配置正在应用，请稍后重新打开设置。"
+        elif settings.get("writable") is not True:
+            blocked = _text(settings.get("message"), 180) or "当前配置只读，请检查宿主机 config.json 的写入权限。"
+        scope = hashlib.sha256(os.fsencode(Path(self._bridge_dir).resolve())).hexdigest()
+        return model, revision, scope, blocked
+
+    def _settings_form(self, fields_json, defaults):
+        n = self._view_node
+        fields_json.append(n("VDivider", **{"class": "my-4"}))
+        fields_json.append(n("div", "归档器设置", **{"class": "text-h6 mb-2"}))
+        try:
+            model, revision, scope, blocked = self._settings_snapshot()
+        except (OSError, RuntimeError, ValueError) as err:
+            message = str(err) if isinstance(err, ValueError) else "无法读取归档器状态，请检查服务和共享目录。"
+            fields_json.append(n("VAlert", message, type="info", variant="tonal"))
+            return
+        fields_json.append(n("VAlert", blocked or
+                             "修改后勾选下方“应用归档器设置”再保存。归档器会等待已派发的文件完成，写入 config.json 后自动生效。请在插件详情查看操作回执。",
+                             type="warning" if blocked else "info", variant="tonal"))
+        for title, group in _SETTING_GROUPS:
+            fields_json.append(n("div", title, **{"class": "text-subtitle-1 font-weight-bold mt-4 mb-2"}))
+            cols = []
+            for key, label, kind, hint in group:
+                name = "settings_" + key
+                defaults[name] = model[key]
+                props = {"disabled": bool(blocked), "density": "compact", "hide-details": "auto"}
+                if hint:
+                    props.update({"hint": hint, "persistent-hint": True})
+                if kind == "bytes":
+                    props.update(inputmode="numeric")
+                elif kind in _MAX_SETTING:
+                    props.update(type="number", min=1, max=_MAX_SETTING[kind], step=1)
+                field = self._field("VSwitch" if kind == "switch" else "VTextField", name, label, **props)
+                cols.append(n("VCol", content=[field], cols=12, md=12 if kind == "switch" else 6))
+            fields_json.append(n("VRow", content=cols, dense=True))
+        if not blocked:
+            defaults.update(settings_revision=revision, settings_scope=scope, settings_apply=False)
+            fields_json.append(self._field("VSwitch", "settings_apply", "应用归档器设置（仅本次保存）",
+                                           color="primary", **{"class": "mt-4"}))
+
+    def _apply_settings_locked(self, draft):
+        try:
+            model, revision, scope, blocked = self._settings_snapshot()
+            if blocked:
+                return blocked
+            if draft.pop("scope", None) != scope or draft.pop("revision", None) != revision:
+                return "共享目录或归档器配置已经变化，请重新打开设置后再修改。"
+            draft.pop("apply", None)
+            changes = {}
+            for key, value in draft.items():
+                if key not in model:
+                    return "包含不支持的归档器设置，未提交。"
+                if value == model[key] and type(value) is type(model[key]):
+                    continue
+                parsed = _parse_setting(key, value)
+                if (str(parsed) if type(parsed) is int else parsed) != model[key]:
+                    changes[key] = parsed
+            if changes:
+                self._publish_command_locked("update_settings", revision=revision, settings=changes)
+            return ""
+        except ValueError as err:
+            return _text(str(err))
+        except (OSError, RuntimeError):
+            return "未能提交归档器设置，请检查服务和共享目录的读写权限。"
 
     def _bridge_path(self, *parts):
         return self._scoped_bridge_path(self._bridge_dir, *parts)
@@ -720,20 +886,24 @@ class GDriveArchiverBridge(_PluginBase):
                 if raw.get("version") != 2 or raw.get("running") is not True or not (0 <= age <= 15):
                     raise ValueError("归档器离线或不支持控制，请检查状态")
                 relative = self._relative_directory(payload.relative_path) if action == "enqueue" else ""
-                command = {"version": 2, "id": uuid.uuid4().hex, "action": action, "created_at": _now()}
+                fields = {}
                 if payload.job_id:
-                    command["job_id"] = payload.job_id
+                    fields["job_id"] = payload.job_id
                 if relative:
-                    command["relative_path"] = relative
-                self._atomic_write(self._bridge_path("commands", command["id"] + ".json"), command)
-                reply = CommandView(id=command["id"], action=action, status="pending",
-                                    message="已提交，等待宿主机确认", created_at=command["created_at"])
-                self._commands = (self._commands + [{**asdict(reply), "bridge_dir": str(Path(self._bridge_dir).resolve())}])[-20:]
-                self._commands_dirty = True
-                self._save_commands_locked()
-                return reply
+                    fields["relative_path"] = relative
+                return self._publish_command_locked(action, **fields)
             except (OSError, ValueError, RecursionError) as err:
                 return CommandView(action=action, message=_text(str(err)))
+
+    def _publish_command_locked(self, action, **fields):
+        command = {"version": 2, "id": uuid.uuid4().hex, "action": action, "created_at": _now(), **fields}
+        self._atomic_write(self._bridge_path("commands", command["id"] + ".json"), command)
+        reply = CommandView(id=command["id"], action=action, status="pending",
+                            message="已提交，等待宿主机确认", created_at=command["created_at"])
+        self._commands = (self._commands + [{**asdict(reply), "bridge_dir": str(Path(self._bridge_dir).resolve())}])[-20:]
+        self._commands_dirty = True
+        self._save_commands_locked()
+        return reply
 
     def get_result(self, command_id: str) -> CommandView:
         if not isinstance(command_id, str) or not _HEX32.fullmatch(command_id):
@@ -753,7 +923,7 @@ class GDriveArchiverBridge(_PluginBase):
             return CommandView(id=command_id, action=_text(saved.get("action")), status="unknown", message="bridge 配置已变化，未查询旧归档器的回执")
         try:
             raw = self._read_json(self._scoped_bridge_path(scope, "results", command_id + ".json"))
-            if raw.get("version") != 2 or raw.get("id") != command_id or raw.get("action") not in _ACTIONS or raw.get("status") not in {"done", "error"} or (saved.get("action") and saved["action"] != raw["action"]):
+            if raw.get("version") != 2 or raw.get("id") != command_id or raw.get("action") not in _RESULT_ACTIONS or raw.get("status") not in {"done", "error"} or (saved.get("action") and saved["action"] != raw["action"]):
                 raise ValueError("无效命令回执")
             result = _model(CommandView, raw)
             with self._lock:
@@ -1037,7 +1207,8 @@ class GDriveArchiverBridge(_PluginBase):
             if job.last_error:
                 detail += "\n" + job.last_error
             jobs.append((job.relative_path or "未命名任务", detail))
-        actions = {"pause": "暂停新上传", "resume": "恢复上传", "retry": "重试任务", "clear_failed": "清除失效任务", "check_accounts": "检查账号", "enqueue": "手动入队"}
+        actions = {"pause": "暂停新上传", "resume": "恢复上传", "retry": "重试任务", "clear_failed": "清除失效任务",
+                   "check_accounts": "检查账号", "enqueue": "手动入队", "update_settings": "应用归档器设置"}
         panels = [self._detail_panel(f"任务队列 · 显示 {len(jobs)}/{sum(state.job_counts.values())} 项", self._detail_rows(jobs)),
                   self._detail_panel(f"上传账号 · 显示 {min(50, len(state.accounts))}/{len(state.accounts)} 项", self._account_cards(state, 50)),
                   self._detail_panel("操作回执 · 最近 20 条", self._detail_rows([

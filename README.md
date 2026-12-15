@@ -8,8 +8,8 @@
 
 | MoviePilot | 索引 | 自包含源码 | 插件版本 |
 | --- | --- | --- | --- |
-| V2，`>=2.0.0,<3.0.0` | `package.v2.json` | `plugins.v2/gdrivearchiverbridge/__init__.py` | 2.5.0 |
-| V3，`>=3.0.0` | `package.v3.json` | `plugins.v3/gdrivearchiverbridge/__init__.py` | 3.5.0 |
+| V2，`>=2.0.0,<3.0.0` | `package.v2.json` | `plugins.v2/gdrivearchiverbridge/__init__.py` | 2.6.0 |
+| V3，`>=3.0.0` | `package.v3.json` | `plugins.v3/gdrivearchiverbridge/__init__.py` | 3.6.0 |
 
 V2 使用对应的历史宿主导入；V3 使用 `app.sdk.plugin`、`app.sdk.events` 和 `app.sdk.logging`。两个目录都能单独被 MP 安装，不需要安装另一版本的源码，无额外 Python 依赖。
 
@@ -22,6 +22,24 @@ volumes:
 ```
 
 插件配置 `library_root=/media`、`bridge_dir=/bridge` 并启用。宿主机配置使用对应的实际路径。原生 Windows MP 则填写 Windows 的媒体根目录和 bridge 目录。容器与宿主机均需对 bridge 有读写权限；不要把账号目录挂进 MP。
+
+## 在线修改归档器设置
+
+V2 2.6.0 和 V3 3.6.0 起，先升级宿主机归档器，再更新插件。启用插件并保存后，重新打开设置。旧归档器仍可使用原有功能，在线配置区会提示升级。
+
+1. 在“归档器设置”修改需要的选项，例如在“传输与网络”打开“上传优先使用 IPv6”。
+2. 勾选 **“应用归档器设置（仅本次保存）”** 并保存。若同时勾选“执行一次所选操作”，两项都不会提交。
+3. 在插件详情查看“应用归档器设置”回执。归档器会暂缓派发，等已派发的文件完成，再写入宿主机原来的 `config.json` 并自动重载。队列和暂停状态保留。`pending` 表示等待，`done` 表示生效，`error` 时查看原因。若配置或共享目录已变化，重新打开设置后再修改。
+
+| 修改位置 | 可调整的内容 |
+| --- | --- |
+| 传输与网络（7 项） | IPv6 优先、跳过图片、定期补传字幕、全局并发、单账号并发、上传分块大小、分块上传阈值 |
+| 扫描与重试（6 项） | 任务扫描、稳定等待、失败重试、账号发现、健康检查间隔及历史保留天数 |
+| 账号容量与额度（2 项） | 最低总容量、单账号滚动 24 小时预算。单位为字节，严格大于 750 GB 的门槛填 `750000000001`，750 GB 预算填 `750000000000` |
+| 仅宿主机（7 项） | 媒体根目录、队列目录、状态目录、账号目录、rclone 路径、个人盘暂存目录、团队盘映射。这些字段涉及文件访问权限、可执行程序和媒体去向 |
+| 仅 MoviePilot | 插件启用、MP 内的媒体与 bridge 路径、通知及轮询间隔、首页速率汇总 |
+
+归档参数只保存在一份 `config.json` 中。插件读取 `bridge/status.json` 的当前值，通过 bridge 发送变更项和版本号，无需挂载配置文件或 OAuth 账号目录。离线或状态过期时不能提交。若提示只读，请让归档器用户可写配置文件及其专用父目录。旧 systemd 服务还需把 `ReadWritePaths` 中的 `/etc/gdrive-archiver/accounts` 调整为 `/etc/gdrive-archiver`，重新加载服务定义并在活动上传完成后重启归档器。
 
 ## 仪表盘与控制
 
@@ -60,7 +78,7 @@ V2 2.2.0 / V3 3.2.0 起，启用插件后默认把 archiver 的上传速度加�
 3. 勾选“执行一次所选操作（保存后自动关闭）”，然后保存。
 4. 回到首页“Google Drive 归档”仪表盘或插件详情页，查看“操作回执”。对应的 `pause` 或 `resume` 显示 `done`，才表示归档器已执行；`pending` 仍在等待，`error` 需按提示处理。
 
-新安装默认不选择操作，避免误暂停；旧配置保留已选操作。每次执行前先确认选择，想继续时选择“继续上传”再勾选执行一次。普通保存且未勾选执行一次，不会提交控制。
+新安装默认不选择操作，避免误暂停。旧配置保留已选操作。每次执行前先确认选择，想继续时选择“继续上传”再勾选执行一次。只保存插件选项时，请将“执行一次所选操作”和“应用归档器设置”都保持关闭。
 
 暂停会停止新文件以及等待账号的文件开始上传；已经开始的上传会继续完成移动和本地清理。因此 `pause / done` 后可能仍看到当前文件传输，待它完成后活动传输数归零。
 
@@ -110,7 +128,7 @@ V2 2.3.0 / V3 3.3.0 起，桥接写入失败的整理事件会保存在 MoviePil
 | 路径 | 写入方 | 用途 |
 | --- | --- | --- |
 | `bridge/inbox/*.json` | 插件 | 整理事件任务 |
-| `bridge/status.json` | 宿主机 | 原子替换的公开状态快照 |
+| `bridge/status.json` | 宿主机 | 原子替换的公开状态快照，支持在线配置时含 `settings` |
 | `bridge/commands/<32位ID>.json` | 插件 | 带唯一 ID 的控制请求 |
 | `bridge/results/<32位ID>.json` | 宿主机 | `done/error` 回执 |
 | `bridge/outbox/*.json` | 宿主机 | 归档结果通知 |
@@ -142,6 +160,8 @@ GET  /api/v1/plugin/GDriveArchiverBridge/result/{command_id}
 ```
 
 POST JSON 示例：暂停 `{"action":"pause"}`，继续 `{"action":"resume"}`，重试 `{"action":"retry","job_id":"<64位任务ID>"}`，清除失效任务 `{"action":"clear_failed","job_id":"<64位任务ID，可选>"}`，手动入队 `{"action":"enqueue","relative_path":"欧美剧集/剧名"}`。这些请求也需要读取对应回执确认执行。
+
+配置变更 `update_settings` 由插件设置页通过 bridge 提交，通用 `POST /command` 不接受此操作。
 
 控制响应示例：
 

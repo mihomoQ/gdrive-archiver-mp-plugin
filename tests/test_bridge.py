@@ -84,7 +84,7 @@ def load_plugin(version):
     return module
 
 
-class BridgeContract:
+class BridgeFixture:
     def setUp(self):
         self.module = load_plugin(self.version)
         self.temp = tempfile.TemporaryDirectory()
@@ -115,6 +115,8 @@ class BridgeContract:
         return {"version": 1, "job_id": "a" * 64, "status": "complete", "title": "归档完成",
                 "relative_path": "欧美剧集/Example", "message": "大小检查通过", "created_at": "2026-10-21T00:00:00Z", **extra}
 
+
+class BridgeContract(BridgeFixture):
     def test_both_event_payload_shapes_group_episode(self):
         episode = self.folder / "Season 1" / "S01E01.mkv"
         episode.parent.mkdir()
@@ -339,12 +341,12 @@ class DistributionTests(unittest.TestCase):
     def test_self_contained_versions_stay_in_parity(self):
         v2 = (ROOT / "plugins.v2/gdrivearchiverbridge/__init__.py").read_text(encoding="utf-8")
         v3 = (ROOT / "plugins.v3/gdrivearchiverbridge/__init__.py").read_text(encoding="utf-8")
-        v2 = v2.replace("app.core.event", "app.sdk.events").replace("app.log import", "app.sdk.logging import").replace("app.plugins import", "app.sdk.plugin import").replace('plugin_version = "2.5.0"', 'plugin_version = "3.5.0"')
+        v2 = v2.replace("app.core.event", "app.sdk.events").replace("app.log import", "app.sdk.logging import").replace("app.plugins import", "app.sdk.plugin import").replace('plugin_version = "2.6.0"', 'plugin_version = "3.6.0"')
         self.assertEqual(v2, v3)
         for version in (2, 3):
             manifest = json.loads((ROOT / f"package.v{version}.json").read_text(encoding="utf-8"))["GDriveArchiverBridge"]
-            self.assertEqual(f"{version}.5.0", manifest["version"])
-            self.assertIn(f"v{version}.5.0", manifest["history"])
+            self.assertEqual(f"{version}.6.0", manifest["version"])
+            self.assertIn(f"v{version}.6.0", manifest["history"])
             self.assertIn(f">={version}.0.0", manifest["system_version"])
 
 
